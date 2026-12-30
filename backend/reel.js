@@ -16,6 +16,7 @@ const UPLOAD_TOKEN_SECONDS = 30 * 60
 const API = 'https://api.imagekit.io/v1/files'
 const UPLOAD_URL = 'https://upload.imagekit.io/api/v2/files/upload'
 const UPLOAD_EXTENSIONS = ['mp4', 'webm', 'mov']
+const REEL_FILE_EXTENSIONS = [...UPLOAD_EXTENSIONS, 'jpg']
 
 export const reelUserFolder = (userId) => `${REEL_FOLDER}/u${userId}`
 
@@ -172,7 +173,7 @@ export async function listReelFiles(config, { pageSize = 100, maxPages = 50 } = 
   const files = []
   for (let page = 0; page < maxPages; page += 1) {
     const query = new URLSearchParams({
-      searchQuery: `type = "file" AND format IN [${UPLOAD_EXTENSIONS.map((ext) => `"${ext}"`).join(', ')}]`,
+      searchQuery: `type = "file" AND format IN [${REEL_FILE_EXTENSIONS.map((ext) => `"${ext}"`).join(', ')}]`,
       sort: 'ASC_CREATED',
       limit: String(pageSize),
       skip: String(page * pageSize),

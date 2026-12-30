@@ -3013,6 +3013,26 @@ html.overlay-open {
   transform: scale(1.15);
 }
 
+.story-media-status {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 3;
+  max-width: calc(100% - 24px);
+  padding: 7px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.68);
+  color: #ffffff;
+  font-size: 0.75rem;
+  text-align: center;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.story-media-status.is-error {
+  border-radius: 10px;
+}
+
 .story-placeholder {
   position: absolute;
   inset: 0;

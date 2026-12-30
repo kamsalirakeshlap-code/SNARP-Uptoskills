@@ -132,6 +132,8 @@ export function groupStories(rows, viewerId) {
       audience: row.audience ?? 'followers',
       image_url: row.image_url ?? null,
       media_url: row.media_url ?? null,
+      thumbnail_url: row.thumbnail_url ?? null,
+      media_processing_status: row.media_processing_status ?? 'ready',
       clip_start: row.clip_start ?? null,
       clip_end: row.clip_end ?? null,
       part: row.part ?? null,

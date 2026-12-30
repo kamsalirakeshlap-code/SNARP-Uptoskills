@@ -38,6 +38,17 @@ test('orders each person\'s stories oldest first so they play in order', () => {
   assert.equal(group.latest, group.items[2].created_at)
 })
 
+test('exposes story video processing and poster metadata with safe defaults', () => {
+  const [group] = groupStories([
+    row(1, 5, 1, false, { kind: 'video', media_url: '/api/story-media/id?resolution=720', thumbnail_url: '/api/story-media/id/thumbnail', media_processing_status: 'processing' }),
+    row(2, 5, 2),
+  ], 1)
+  assert.equal(group.items[1].media_processing_status, 'processing')
+  assert.equal(group.items[1].thumbnail_url, '/api/story-media/id/thumbnail')
+  assert.equal(group.items[0].media_processing_status, 'ready')
+  assert.equal(group.items[0].thumbnail_url, null)
+})
+
 test('caps the number of people in the row', () => {
   const rows = Array.from({ length: STORY_GROUP_LIMIT + 5 }, (_, i) => row(i + 1, i + 10, i))
   assert.equal(groupStories(rows, 1).length, STORY_GROUP_LIMIT)

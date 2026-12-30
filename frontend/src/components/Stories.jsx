@@ -915,9 +915,13 @@ export function StoryViewer({ me, groups, start, onClose, onSeen, onDeleted, onA
             <img key={story.id} className="story-media" src={story.image_url} alt={label} draggable={false} />
           </>}
           {story.kind === 'video' && (
-            <video key={story.media_url} ref={videoRef} className="story-media" src={story.media_url} playsInline preload="auto" aria-label={label}
+            <video key={story.media_url} ref={videoRef} className="story-media" src={story.media_url} poster={story.thumbnail_url ?? undefined} playsInline preload="auto" aria-label={label}
               onLoadedMetadata={(e) => { e.currentTarget.currentTime = story.clip_start }} />
           )}
+          {story.kind === 'video' && ['queued', 'processing'].includes(story.media_processing_status)
+            && <span className="story-media-status" role="status">Optimizing video…</span>}
+          {story.kind === 'video' && story.media_processing_status === 'failed'
+            && <span className="story-media-status is-error" role="status">Optimization failed; original video is available.</span>}
           {story.kind === 'text' && <span className="sr-only">{label}</span>}
           <StoryLayers story={story} onOpen={onClose} />
         </div>

@@ -336,6 +336,7 @@ function ReelShare({ reel, viewer, onClose }) {
 
 function Reel({ reel, index, viewer, active, near, muted, onMute, onUpdate, onRemove, onComments, onShare, onEdit, onStep, total, speed, onSpeed, autoNext, controlsRef }) {
   const videoRef = useRef(null)
+  const onUpdateRef = useRef(onUpdate)
   const viewedRef = useRef(false)
   const barRef = useRef(null)
   const scrubRef = useRef(null)
@@ -359,6 +360,34 @@ function Reel({ reel, index, viewer, active, near, muted, onMute, onUpdate, onRe
   const end = reel.trim_end ?? reel.duration ?? null
   const natural = reel.width && reel.height ? { width: reel.width, height: reel.height } : null
   const silent = muted || reel.audio_muted
+  const processing = ['queued', 'processing'].includes(reel.processing_status)
+  const rendition = typeof window === 'undefined' ? 720 : window.innerWidth <= 500 ? 360 : window.innerWidth <= 1000 ? 480 : 720
+  const videoUrl = reel.processing_status === 'ready'
+    ? reel.processed_video_urls?.[rendition] ?? reel.processed_video_urls?.['720'] ?? reel.video_url
+    : reel.video_url
+
+  useEffect(() => { onUpdateRef.current = onUpdate }, [onUpdate])
+
+  useEffect(() => {
+    if (!processing) return undefined
+    let active = true
+    let timer
+    const refresh = async () => {
+      try {
+        const latest = await api(`/reels/${reel.id}`)
+        if (!active) return
+        onUpdateRef.current(latest)
+        if (['queued', 'processing'].includes(latest.processing_status)) timer = setTimeout(refresh, 4000)
+      } catch (err) {
+        if (active) {
+          console.error('Reel processing status refresh failed', err)
+          timer = setTimeout(refresh, 10000)
+        }
+      }
+    }
+    timer = setTimeout(refresh, 4000)
+    return () => { active = false; clearTimeout(timer) }
+  }, [reel.id, processing])
 
   useEffect(() => {
     const video = videoRef.current
@@ -532,12 +561,14 @@ function Reel({ reel, index, viewer, active, near, muted, onMute, onUpdate, onRe
     <article className={`reel ${active ? 'is-active' : ''}`} data-index={index} aria-label={`Reel by ${reel.author_name}`} id={`reel-${reel.id}`}>
       {reel.thumbnail_url && <span className="reel-ambient" aria-hidden="true" style={{ backgroundImage: `url("${reel.thumbnail_url}")` }} />}
       <div className="reel-stage">
+        {processing && <p className="reel-media-status" role="status">Optimizing video…</p>}
+        {reel.processing_status === 'failed' && <p className="reel-media-status is-error" role="status">Video optimization failed. The original video is still available.</p>}
         {reel.thumbnail_url && !(near && started) && <img className="reel-cover" src={reel.thumbnail_url} alt="" loading="lazy" />}
         {near && (
           <ReelFrame crop={reel.crop ?? undefined} natural={natural} filter={reel.filter} className={started ? '' : 'waiting'}>
             <video
               ref={videoRef}
-              src={`${reel.video_url}#t=${start}`}
+              src={`${videoUrl}#t=${start}`}
               muted={silent}
               loop
               playsInline

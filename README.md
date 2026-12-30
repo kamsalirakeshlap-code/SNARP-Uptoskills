@@ -50,6 +50,7 @@ This README describes the project **as it stands today**: what works end to end,
 | Communities | Implemented MVP | Create communities, join/leave, member discussions, owner editing and post moderation persist in PostgreSQL |
 | Events | Implemented MVP | Upcoming events, author/moderator/admin publishing, event details, registration and capacity enforcement persist in PostgreSQL |
 | Messages | Implemented MVP | Private one-to-one conversations persist; active threads refresh periodically |
+| Reels and story videos | ✅ Working | Videos are queued for background FFmpeg processing; reels use ImageKit for 360p/480p/720p MP4 renditions and thumbnails, and story videos keep the optimized renditions and thumbnail in PostgreSQL |
 | Notifications | Implemented MVP | Persisted alerts for post likes and comments, paper likes and comments, new followers, paper reviews and messages, with unread/read state |
 | Submit a paper | ✅ Working | Three steps on one page with a clickable step bar: **1 Upload** (drag and drop, Preview, "Fill in and continue" reads the PDF and shows what it found), **2 Details** (title, abstract, domain, DOI, keywords, with the PDF shown alongside on wide screens), **3 Authors & submit** (co-authors from friends, notes for reviewers and a summary with Edit links). Each step is checked before moving on, Enter moves to the next step, and server errors jump to the step with the problem. Suggested values are marked "From PDF" and can be undone |
 | Co-authors (friends only) | ✅ Working | The submitter is always author 1; co-authors are picked from a searchable list of friends (mutual follows) and linked to their accounts. The server rejects anyone else. Co-authors are notified, the published paper links to their profiles and appears on them with a "Co-author" tag, and co-authors cannot peer-review the paper. Suggest from PDF adds friends named in the paper and lists the rest |
@@ -78,12 +79,12 @@ Paper submission, review, approval/rejection, feed publication, search and PDF r
 |---|---|
 | Frontend | React 19, Vite, React Router 7, GSAP 3 (ScrollTrigger, ScrollSmoother, SplitText, DrawSVG, Flip), Phosphor Icons (app), Hugeicons (landing), Geist font (self-hosted) |
 | Backend | Node.js 22.13+ (tested on 22.16 and 24), Express 5, PDF.js for reading uploaded papers |
-| Database | PostgreSQL (all data, including images, lives here) |
+| Database and media storage | PostgreSQL for application data, images and story videos; ImageKit for reel source and processed video assets |
 | Auth | JWT (`jsonwebtoken`) and `bcryptjs` |
 | Uploads | Multer (in-memory) with file-signature validation |
 | Deployment | Dockerfile (multi-stage, Node 22 Alpine), docker-compose with PostgreSQL 17, GitHub Actions CI |
 
-No external storage (Cloudinary, S3, R2) is used. **Everything is stored in PostgreSQL.**
+Post images and story video media are stored in PostgreSQL. Reel videos use the configured ImageKit account; ImageKit is optional, and reels remain disabled when it is not configured.
 
 ---
 
@@ -143,6 +144,7 @@ sequenceDiagram
 
 - **Node.js 22.13 or newer** (the backend uses `--env-file-if-exists`, and PDF.js needs 22.13)
 - **PostgreSQL** running locally (any recent version with `gen_random_uuid()`, so 13+; 17 is tested)
+- **FFmpeg** available on `PATH` for local video processing (Docker installs FFmpeg in the app image)
 
 Or skip both and run the production stack with Docker: see [Deployment](#deployment).
 
@@ -310,6 +312,18 @@ Environment variables read by `backend/server.js`. Local development reads `back
 | `API_RATE_LIMIT` | `1500` | Requests per IP per 15 minutes across `/api` |
 | `WRITE_RATE_LIMIT` | `30` | Posts, comments, messages, reports and uploads per account per minute |
 | `PAPER_MAX_PDF_BYTES` | `10485760` | PDF upload limit, capped at 10 MB |
+| `IMAGEKIT_PUBLIC_KEY`, `IMAGEKIT_PRIVATE_KEY`, `IMAGEKIT_URL_ENDPOINT` | unset | Required together to enable reel upload and store reel renditions; keep the private key in the server environment only |
+| `FFMPEG_PATH` | `ffmpeg` | FFmpeg executable used by the background video worker |
+
+### Video media processing
+
+Reel uploads continue to go directly from the browser to ImageKit using the existing short-lived upload signature. Publishing a reel writes its source URL and a `queued` processing status to PostgreSQL, then returns immediately. A database-backed worker claims queued work with `SKIP LOCKED`, downloads the source into a temporary directory, creates H.264/AAC MP4 renditions at 360p, 480p and 720p plus a JPEG thumbnail, uploads the outputs to ImageKit, and records the rendition URLs, thumbnail URL and status. Reels play the original while processing and switch to an appropriate optimized rendition when ready. Processing errors are retried up to four attempts with backoff; failed optimization does not disable playback of the original.
+
+Story uploads keep using their existing PostgreSQL `story_media` records. The same worker creates 360p, 480p and 720p versions and an optimized JPEG thumbnail; the 720p rendition replaces the original streaming payload, while the other renditions are available through `/api/story-media/:id?resolution=360|480|720`. Original content remains playable during processing and after a processing failure. Temporary FFmpeg files are removed after success or failure.
+
+Configure `IMAGEKIT_PUBLIC_KEY`, `IMAGEKIT_PRIVATE_KEY`, and `IMAGEKIT_URL_ENDPOINT` in the backend environment (or the matching root `.env` values used by Docker Compose). Install FFmpeg locally and set `FFMPEG_PATH` only if its executable is not named `ffmpeg` or is not on `PATH`. Do not put credentials in frontend settings or source files.
+
+**Manual media verification:** upload representative MP4, MOV and WebM files as reels (up to 100 MB / 15 minutes); upload MP4 files as stories (up to 40 MB / 60 seconds). Confirm the API initially returns `queued`/`processing`, then `ready`; check that reel URLs include all three resolutions and a JPEG thumbnail; play, seek and replay the optimized reel and story video; verify the story `Range` response for each requested resolution; and confirm a chosen reel cover still takes precedence over its generated thumbnail. To check retries, temporarily point `FFMPEG_PATH` at a nonexistent executable in a non-production environment, upload a video, and verify it becomes `failed` after four logged attempts while the original still plays. Restore FFmpeg and restart the service before further uploads.
 
 ---
 
@@ -1015,6 +1029,8 @@ npm --prefix frontend run build
 ```
 
 Backend unit tests cover validation, sessions, paper discovery SQL construction, and migration-runner behavior. Frontend tests cover citation helpers.
+
+The backend media-processing unit tests check the rendition codec/bitrate settings and thumbnail timestamp selection. End-to-end media playback and error/retry checks require FFmpeg, PostgreSQL, and (for reels) valid ImageKit credentials; use the manual media verification checklist above.
 
 The smoke test runs the real server against a real database: health check, security headers, sign-up, posting, likes, comments, following and the Following feed (with a second temporary account), password change, logout, account deletion and (with `SMOKE_EXPECT_FRONTEND=true`) the served frontend.
 

@@ -45,6 +45,7 @@ import { buildPaperAnswerMessages, canAccessPaperForChat } from './paperChat.js'
 import { completeChat, indexPaper, indexPendingPapers, searchExcerpts } from './paper-chat.js'
 import { createMailer, createVerificationToken, failedSignInEmail, hashToken, newSignInEmail, isTokenShape, passwordResetEmail, postRemovedEmail, accountSuspendedEmail, RESET_TTL_MINUTES, settleWithin, twoStepOffEmail, VERIFICATION_TTL_HOURS, verificationEmail } from './mailer.js'
 import { fileHash, contentHash, extractPdfText, normalizeDoi, checkDuplicate, saveFingerprint, signatureSimilarity } from './dedup.js'
+import { createMediaProcessor } from './media-processing.js'
 
 const FRONTEND_DIST = process.env.FRONTEND_DIST || fileURLToPath(new URL('../frontend/dist/', import.meta.url))
 const SERVE_FRONTEND = process.env.SERVE_FRONTEND !== 'false' && existsSync(join(FRONTEND_DIST, 'index.html'))
@@ -168,6 +169,10 @@ if (trustProxyConfig) {
 }
 app.disable('x-powered-by')
 const IMAGEKIT = imagekitConfig()
+const mediaProcessor = createMediaProcessor({ pool, imagekit: IMAGEKIT, log })
+const runMediaWorker = () => mediaProcessor.drain().catch((err) => log('error', 'media_worker_failed', { message: err.message }))
+runMediaWorker()
+setInterval(runMediaWorker, 5000).unref()
 const REEL_ORIGIN = IMAGEKIT ? ` ${IMAGEKIT.origin}` : ''
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
@@ -3031,7 +3036,11 @@ app.patch('/api/posts/:id', auth, async (req, res) => {
 })
 
 const STORY_SELECT = `SELECT s.id, s.user_id, s.kind, s.audience, s.caption, s.created_at, s.expires_at, s.clip_start, s.clip_end, s.part, s.parts, s.background, s.overlay,
-    '/api/images/' || s.image_id::text AS image_url, '/api/story-media/' || s.media_id::text AS media_url,
+    '/api/images/' || s.image_id::text AS image_url,
+    '/api/story-media/' || s.media_id::text || '?resolution=720' AS media_url,
+    COALESCE((SELECT m.processing_status FROM story_media m WHERE m.id = s.media_id), 'ready') AS media_processing_status,
+    CASE WHEN EXISTS (SELECT 1 FROM story_media m WHERE m.id = s.media_id AND m.thumbnail_data IS NOT NULL)
+      THEN '/api/story-media/' || s.media_id::text || '/thumbnail' END AS thumbnail_url,
     u.name, CASE WHEN u.profile_image_id IS NULL THEN NULL ELSE '/api/images/' || u.profile_image_id::text END AS avatar_url,
     EXISTS (SELECT 1 FROM story_views v WHERE v.story_id = s.id AND v.viewer_id = $1) AS seen,
     CASE WHEN s.user_id = $1 THEN (SELECT count(*)::int FROM story_views v WHERE v.story_id = s.id AND v.viewer_id <> s.user_id) END AS view_count,
@@ -3158,13 +3167,37 @@ app.post('/api/stories', auth, writeLimiter, (req, res, next) => storyUpload.sin
   }
 })
 
+app.get('/api/story-media/:id/thumbnail', async (req, res) => {
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(404).end()
+  const { rows } = await pool.query('SELECT thumbnail_data FROM story_media WHERE id = $1 AND thumbnail_data IS NOT NULL', [req.params.id])
+  if (!rows[0]) return res.status(404).end()
+  res.set({
+    'Content-Type': 'image/jpeg',
+    'Cache-Control': 'private, max-age=86400',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+  }).end(rows[0].thumbnail_data)
+})
+
 // Video bytes for stories. Supports byte ranges so browsers can stream and seek to each 15 second part.
 app.get('/api/story-media/:id', async (req, res) => {
   if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(404).end()
-  const { rows } = await pool.query('SELECT mime, octet_length(data)::bigint AS size FROM story_media WHERE id = $1', [req.params.id])
+  const resolution = ['360', '480'].includes(String(req.query.resolution)) ? String(req.query.resolution) : '720'
+  const dataColumn = resolution === '360' ? 'data_360' : resolution === '480' ? 'data_480' : 'data'
+  const { rows } = await pool.query(
+    `SELECT CASE WHEN processing_status = 'ready' AND data_360 IS NOT NULL THEN 'video/mp4' ELSE mime END AS mime,
+       octet_length(CASE WHEN processing_status = 'ready' AND data_360 IS NOT NULL THEN COALESCE(${dataColumn}, data) ELSE data END)::bigint AS size,
+       processing_status
+     FROM story_media WHERE id = $1`,
+    [req.params.id],
+  )
   if (!rows[0]) return res.status(404).end()
   const size = Number(rows[0].size)
-  const headers = { 'Content-Type': rows[0].mime, 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=86400', 'Cross-Origin-Resource-Policy': 'same-origin' }
+  const headers = {
+    'Content-Type': rows[0].mime,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': rows[0].processing_status === 'ready' ? 'private, max-age=31536000, immutable' : 'no-store',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+  }
   const match = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? '').trim())
   let start = 0
   let end = size - 1
@@ -3178,7 +3211,11 @@ app.get('/api/story-media/:id', async (req, res) => {
     end = Math.min(end, start + 4 * 1024 * 1024 - 1)
   }
   const length = end - start + 1
-  const chunk = await pool.query('SELECT substring(data FROM $2 FOR $3) AS bytes FROM story_media WHERE id = $1', [req.params.id, start + 1, length])
+  const chunk = await pool.query(
+    `SELECT substring(CASE WHEN $4 = 'ready' AND data_360 IS NOT NULL THEN COALESCE(${dataColumn}, data) ELSE data END FROM $2 FOR $3) AS bytes
+     FROM story_media WHERE id = $1`,
+    [req.params.id, start + 1, length, rows[0].processing_status],
+  )
   if (!chunk.rows[0]) return res.status(404).end()
   res.status(match && (match[1] || match[2]) ? 206 : 200).set({
     ...headers,
@@ -3267,7 +3304,11 @@ setInterval(removeExpiredStories, 60 * 60 * 1000).unref()
 // Reels: short vertical videos. Browsers upload the file straight to ImageKit with a short-lived signature,
 // then publish it here; the server re-reads the file from ImageKit and only trusts what ImageKit reports.
 const REEL_PAGE = 8
-const REEL_COLUMNS = `r.id, r.user_id, r.caption, r.video_url, r.mime, r.duration, r.width, r.height,
+const REEL_COLUMNS = `r.id, r.user_id, r.caption,
+  CASE WHEN r.processing_status = 'ready' THEN COALESCE(r.processed_video_urls->>'720', r.video_url) ELSE r.video_url END AS video_url,
+  r.processed_video_urls, r.processing_status,
+  CASE WHEN r.processing_status = 'failed' THEN 'Video optimization failed; the original is still available' END AS processing_error,
+  r.mime, r.duration, r.width, r.height,
   CASE WHEN r.cover_image_id IS NULL THEN r.thumbnail_url ELSE '/api/images/' || r.cover_image_id::text END AS thumbnail_url,
   r.trim_start, r.trim_end, r.crop, r.filter, r.audio_muted, r.hide_counts, r.comments_off, r.alt_text, r.location,
   CASE WHEN r.user_id = $1 THEN r.view_count END AS view_count, r.created_at, u.name AS author_name,
@@ -3286,12 +3327,14 @@ const REEL_COMMENT_COLUMNS = `c.id, c.reel_id, c.user_id, c.parent_id, c.body, c
   EXISTS (SELECT 1 FROM reel_comment_likes cl WHERE cl.comment_id = c.id AND cl.user_id = $2) AS liked_by_me`
 const reelsOff = (res) => res.status(503).json({ error: 'Reels uploads are not set up on this server yet' })
 
-const removeReelFile = async (fileId) => {
+const removeReelFile = async (fileIds) => {
   if (!IMAGEKIT) return
-  try {
-    if (await deleteFile(IMAGEKIT, fileId)) return
-  } catch { /* retried below */ }
-  await pool.query('INSERT INTO reel_file_trash (file_id) VALUES ($1) ON CONFLICT DO NOTHING', [fileId])
+  for (const fileId of new Set(Array.isArray(fileIds) ? fileIds : [fileIds])) {
+    try {
+      if (await deleteFile(IMAGEKIT, fileId)) continue
+    } catch { /* retried below */ }
+    await pool.query('INSERT INTO reel_file_trash (file_id) VALUES ($1) ON CONFLICT DO NOTHING', [fileId])
+  }
 }
 
 app.get('/api/reels/config', auth, (_req, res) => {
@@ -3569,18 +3612,18 @@ app.delete('/api/reel-comments/:id', auth, async (req, res) => {
 app.delete('/api/reels/:id', auth, async (req, res) => {
   if (!isPgBigId(req.params.id)) return res.status(404).json({ error: 'Reel not found' })
   const { rows } = await pool.query(
-    `WITH d AS (DELETE FROM reels WHERE id = $1 AND (user_id = $2 OR $3) RETURNING id, user_id, file_id, cover_image_id),
+    `WITH d AS (DELETE FROM reels WHERE id = $1 AND (user_id = $2 OR $3) RETURNING id, user_id, file_id, processed_file_ids, cover_image_id),
      covers AS (DELETE FROM images WHERE id IN (SELECT cover_image_id FROM d WHERE cover_image_id IS NOT NULL)),
      logged AS (
        INSERT INTO audit_logs (actor_id, action, target_type, target_id, details)
        SELECT $2, 'reel.remove', 'reel', d.id::text, jsonb_build_object('authorId', d.user_id)
        FROM d WHERE d.user_id <> $2
      )
-     SELECT file_id FROM d`,
+     SELECT file_id, processed_file_ids FROM d`,
     [req.params.id, req.userId, isModerator(req)],
   )
   if (!rows[0]) return res.status(404).json({ error: 'Reel not found' })
-  await removeReelFile(rows[0].file_id)
+  await removeReelFile([rows[0].file_id, ...rows[0].processed_file_ids])
   res.status(204).end()
 })
 
@@ -3597,8 +3640,11 @@ const cleanReelFiles = async () => {
     const stale = files.filter((file) => isFileId(file.fileId) && file.filePath?.startsWith(`${REEL_FOLDER}/`)
       && Date.now() - Date.parse(file.createdAt) > 6 * 60 * 60 * 1000)
     if (!stale.length) return
-    const known = await pool.query('SELECT file_id FROM reels WHERE file_id = ANY($1::text[])', [stale.map((file) => file.fileId)])
-    const keep = new Set(known.rows.map((row) => row.file_id))
+    const known = await pool.query(
+      'SELECT file_id, processed_file_ids FROM reels WHERE file_id = ANY($1::text[]) OR processed_file_ids && $1::text[]',
+      [stale.map((file) => file.fileId)],
+    )
+    const keep = new Set(known.rows.flatMap((row) => [row.file_id, ...row.processed_file_ids]))
     for (const file of stale) if (!keep.has(file.fileId)) await deleteFile(IMAGEKIT, file.fileId).catch(() => false)
   } catch (err) {
     log('error', 'reel_cleanup_failed', { message: err.message })
@@ -4548,9 +4594,9 @@ app.post('/api/moderation/reports/:id/:action', auth, reportModerator, writeLimi
         const { rows: [post] } = await db.query('DELETE FROM posts WHERE id = $1 RETURNING image_id', [contentId])
         if (post?.image_id) await db.query('DELETE FROM images WHERE id = $1', [post.image_id])
       } else {
-        const { rows: [reel] } = await db.query('DELETE FROM reels WHERE id = $1 RETURNING file_id, cover_image_id', [contentId])
+        const { rows: [reel] } = await db.query('DELETE FROM reels WHERE id = $1 RETURNING file_id, processed_file_ids, cover_image_id', [contentId])
         if (reel?.cover_image_id) await db.query('DELETE FROM images WHERE id = $1', [reel.cover_image_id])
-        reelFile = reel?.file_id ?? null
+        reelFile = reel ? [reel.file_id, ...reel.processed_file_ids] : null
       }
       removed = true
       await db.query(
